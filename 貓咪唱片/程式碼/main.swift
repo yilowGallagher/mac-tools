@@ -216,6 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self else { return }
                     wakeAt = Date().addingTimeInterval(wait)
                     try await wakeUp(stroll: Double.random(in: 0..<1) < 0.6)
+                    wakeAt = Date().addingTimeInterval(wait) // 走得久也要睡滿五分鐘
                 }
             } catch {} // 被點擊或拖走，就不用做完
         }
@@ -234,6 +235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private static let grandTour = 0.33 // 散步時有多少機率走完整個螢幕
+
     @MainActor private func wakeUp(stroll: Bool) async throws {
         view.play(.rise)
         try await Task.sleep(for: .seconds(1.4))
@@ -241,12 +244,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let home = panel.frame.origin, shape = view.shownRect
             guard let area = (panel.screen ?? NSScreen.main)?.frame.insetBy(dx: 12, dy: 0) else { return }
             let left = home.x + shape.minX - area.minX, right = area.maxX - home.x - shape.maxX
-            var distance = CGFloat.random(in: 180...420)
-            let goLeft = left >= distance && right >= distance ? Bool.random() : left > right
-            distance = min(distance, max(0, goLeft ? left : right))
-            try await walk(to: home.x + (goLeft ? -distance : distance), y: home.y)
-            view.play(.stand, facingRight: !goLeft)
-            try await Task.sleep(for: .seconds(1.5))
+            if Double.random(in: 0..<1) < Self.grandTour { // 大散步：先到近的一邊，再橫越整個螢幕，最後走回來
+                let ends = left < right ? [home.x - left, home.x + right] : [home.x + right, home.x - left]
+                for end in ends where abs(end - panel.frame.minX) > 30 {
+                    let goRight = end > panel.frame.minX
+                    try await walk(to: end, y: home.y)
+                    view.play(.stand, facingRight: goRight)
+                    try await Task.sleep(for: .seconds(1.5))
+                }
+            } else {
+                var distance = CGFloat.random(in: 180...420)
+                let goLeft = left >= distance && right >= distance ? Bool.random() : left > right
+                distance = min(distance, max(0, goLeft ? left : right))
+                try await walk(to: home.x + (goLeft ? -distance : distance), y: home.y)
+                view.play(.stand, facingRight: !goLeft)
+                try await Task.sleep(for: .seconds(1.5))
+            }
             try await walk(to: home.x, y: home.y)
         } else {
             view.play(.stretch)
