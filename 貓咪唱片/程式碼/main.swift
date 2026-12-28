@@ -15,7 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wantsTranslation: Bool { store.object(forKey: "translate") as? Bool ?? true }
     private var ticks = 0
     private var nap: Task<Void, Never>?
-    private var wakeAt = Date()
+    private var wakeAt = Date(), hourAt = Date.distantPast // 下次小散步、下次整點
+    private var lastTrick: Act?
     private var hovering = false, lastMouse = NSPoint.zero
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -44,8 +45,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             view.set(mode: next)
             view.update(position: playing.position, duration: shown?.duration ?? 0)
             place(animated: true)
+            hourAt = nextHour()
             startNap()
         }
+        view.onDoubleClick = { [weak self] in self?.openPlayer() }
         view.onDragStart = { [weak self] in
             guard let self else { return }
             panel.level = .statusBar // 拖移時可以蓋過 Dock
@@ -143,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             t.tolerance = 0.02
             RunLoop.main.add(t, forMode: .common)
             timer = t
+            hourAt = nextHour()
             startNap()
         } else {
             timer?.invalidate()
@@ -169,6 +173,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         ticks += 1
         if ticks % 4 == 0, view.mode == .lyrics { view.update(position: playing.position, duration: shown?.duration ?? 0) }
+    }
+
+    /// 快點兩下：回到正在放音樂的軟體，縮到 Dock 的視窗也會叫出來
+    @objc private func openPlayer() {
+        guard let id = shown?.app, !id.isEmpty,
+              let url = NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.bundleURL
+                ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+        let options = NSWorkspace.OpenConfiguration()
+        options.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: options)
     }
 
     // MARK: 位置
@@ -201,73 +215,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 睡覺時偶爾起來
 
-    /// 每五分鐘醒來一次：散步一段再走回來，或伸個懶腰，然後繼續睡
-    /// restart 是 false 時沿用原本的時間，搬動牠不會重新算五分鐘
+    /// 每十分鐘起來小走一段；整點慢慢走到對面抓牆壁。
+    /// restart 是 false 時沿用原本的時間，搬動牠不會重新算十分鐘
     private func startNap(restart: Bool = true) {
         nap?.cancel()
         guard view.mode == .sleep, timer != nil else { return }
-        let wait = store.object(forKey: "wakeSeconds") as? Double ?? 300
+        let wait = store.object(forKey: "wakeSeconds") as? Double ?? 600
         if restart { wakeAt = Date().addingTimeInterval(wait) }
         nap = Task { @MainActor [weak self] in
             do {
                 while true {
-                    guard let left = self?.wakeAt.timeIntervalSinceNow else { return }
-                    try await Task.sleep(for: .seconds(max(2, left)))
+                    guard let next = self.map({ min($0.wakeAt, $0.hourAt) }) else { return }
+                    try await Task.sleep(for: .seconds(max(2, next.timeIntervalSinceNow)))
                     guard let self else { return }
-                    wakeAt = Date().addingTimeInterval(wait)
-                    try await wakeUp(stroll: Double.random(in: 0..<1) < 0.6)
-                    wakeAt = Date().addingTimeInterval(wait) // 走得久也要睡滿五分鐘
+                    let late = Date().timeIntervalSince(hourAt)
+                    if late >= 0 { hourAt = nextHour() }
+                    if (0..<180).contains(late) { // 剛好整點；電腦睡過頭的就算了
+                        try await wakeUp { try await self.visitWall() }
+                    } else if Date() >= wakeAt {
+                        try await wakeUp { try await self.stroll() }
+                    } else { continue }
+                    wakeAt = Date().addingTimeInterval(wait) // 走完再睡滿十分鐘
                 }
             } catch {} // 被點擊或拖走，就不用做完
         }
     }
 
-    /// 滑鼠碰到睡著的貓：起來伸懶腰或散步，再回去睡。在唱片上只伸懶腰。
+    private func nextHour() -> Date {
+        Calendar.current.nextDate(after: Date(), matching: DateComponents(minute: 0, second: 0), matchingPolicy: .nextTime) ?? Date().addingTimeInterval(3600)
+    }
+
+    /// 滑鼠碰到睡著的貓：起來隨機做一個動作，或小走、大走，再回去睡。在唱片上只做動作
     private func poke() {
         guard view.act == .sleep, view.mode != .lyrics else { return }
         nap?.cancel()
-        let stroll = view.mode == .sleep && Bool.random()
+        guard let trick = Act.tricks.filter({ $0 != lastTrick }).randomElement() ?? Act.tricks.first else { return } // 盡量不連續做一樣的
+        let dice = view.mode == .sleep ? Double.random(in: 0..<1) : 1
+        if dice >= 0.4 { lastTrick = trick }
         nap = Task { @MainActor [weak self] in
             do {
-                try await self?.wakeUp(stroll: stroll)
+                if dice >= 0.4, trick == .roll { // 翻肚不用先站起來
+                    try await self?.perform(.roll)
+                    self?.view.play(.sleep)
+                } else { try await self?.wakeUp {
+                    if dice < 0.15 { try await self?.visitWall() }
+                    else if dice < 0.4 { try await self?.stroll() }
+                    else { try await self?.perform(trick) }
+                } }
                 self?.startNap()
             } catch {} // 被點擊或拖走
         }
     }
 
-    private static let grandTour = 0.33 // 散步時有多少機率走完整個螢幕
-
-    @MainActor private func wakeUp(stroll: Bool) async throws {
-        view.play(.rise)
-        try await Task.sleep(for: .seconds(1.4))
-        if stroll {
-            let home = panel.frame.origin, shape = view.shownRect
-            guard let area = (panel.screen ?? NSScreen.main)?.frame.insetBy(dx: 12, dy: 0) else { return }
-            let left = home.x + shape.minX - area.minX, right = area.maxX - home.x - shape.maxX
-            if Double.random(in: 0..<1) < Self.grandTour { // 大散步：先到近的一邊，再橫越整個螢幕，最後走回來
-                let ends = left < right ? [home.x - left, home.x + right] : [home.x + right, home.x - left]
-                for end in ends where abs(end - panel.frame.minX) > 30 {
-                    let goRight = end > panel.frame.minX
-                    try await walk(to: end, y: home.y)
-                    view.play(.stand, facingRight: goRight)
-                    try await Task.sleep(for: .seconds(1.5))
-                }
-            } else {
-                var distance = CGFloat.random(in: 180...420)
-                let goLeft = left >= distance && right >= distance ? Bool.random() : left > right
-                distance = min(distance, max(0, goLeft ? left : right))
-                try await walk(to: home.x + (goLeft ? -distance : distance), y: home.y)
-                view.play(.stand, facingRight: !goLeft)
-                try await Task.sleep(for: .seconds(1.5))
-            }
-            try await walk(to: home.x, y: home.y)
-        } else {
-            view.play(.stretch)
-            try await Task.sleep(for: .seconds(3))
-        }
-        view.play(.lie)
-        try await Task.sleep(for: .seconds(1.4))
+    /// 起身 → 做事 → 趴回去睡
+    @MainActor private func wakeUp(_ activity: () async throws -> Void) async throws {
+        try await perform(.rise)
+        try await activity()
+        try await perform(.lie)
         view.play(.sleep)
+    }
+
+    @MainActor private func perform(_ act: Act, facingRight: Bool = false) async throws {
+        view.play(act, facingRight: facingRight)
+        try await Task.sleep(for: .seconds(act.seconds))
+    }
+
+    /// 小走一段再走回來
+    @MainActor private func stroll() async throws {
+        let home = panel.frame.origin, shape = view.shownRect
+        guard let area = (panel.screen ?? NSScreen.main)?.frame.insetBy(dx: 12, dy: 0) else { return }
+        let left = home.x + shape.minX - area.minX, right = area.maxX - home.x - shape.maxX
+        var distance = CGFloat.random(in: 180...420)
+        let goLeft = left >= distance && right >= distance ? Bool.random() : left > right
+        distance = min(distance, max(0, goLeft ? left : right))
+        try await walk(to: home.x + (goLeft ? -distance : distance), y: home.y)
+        view.play(.stand, facingRight: !goLeft)
+        try await Task.sleep(for: .seconds(1.5))
+        try await walk(to: home.x, y: home.y)
+    }
+
+    /// 走到比較遠的那面牆（螢幕邊緣），抓一抓再走回來
+    @MainActor private func visitWall() async throws {
+        let home = panel.frame.origin
+        guard let screen = (panel.screen ?? NSScreen.main)?.frame else { return }
+        let middle = home.x + WidgetView.size.width / 2, goRight = middle < screen.midX
+        let reach = (CatArt.paws - CatArt.middle) * CatArt.scale // 身體中心到腳掌
+        let wall = (goRight ? screen.maxX - reach : screen.minX + reach) - WidgetView.size.width / 2
+        try await walk(to: wall, y: home.y)
+        try await perform(.scratch, facingRight: goRight)
+        view.play(.stand, facingRight: goRight)
+        try await Task.sleep(for: .seconds(1))
+        try await walk(to: home.x, y: home.y)
     }
 
     @MainActor private func walk(to x: CGFloat, y: CGFloat) async throws {

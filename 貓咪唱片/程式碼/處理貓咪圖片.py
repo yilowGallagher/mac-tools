@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""把「貓咪圖片」裡的六張圖去背、切格、對齊，存到「貓咪」資料夾給 App 用。
+"""把「貓咪圖片」裡的圖去背、切格、對齊，存到「貓咪」資料夾給 App 用。
 換圖之後重跑這個，再跑 build.sh。需要 Pillow 和 numpy。"""
 from multiprocessing import Pool
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
+import 貓咪變形 as warp
 
 HERE = Path(__file__).resolve().parent
 SOURCE, OUT = HERE.parent / "貓咪圖片", HERE / "貓咪"
 PX = 3                      # 每一點存幾個像素
-CANVAS = (160, 104)         # 每一格的大小（點），要和 Cat.swift 一致
+CANVAS = (160, 122)         # 每一格的大小（點），要和 Cat.swift 一致
 GROUND = 6                  # 腳底離下緣（點）
 EAR = 27                    # 兩耳尖的距離統一成這麼寬（點）；下面各張的數字是原圖的耳距，調大貓就變小
 EYE_X = 116                 # 睜眼的圖：眼睛統一放在這個位置（點）
+WALL_X = 138                # 抓牆壁時腳掌的位置（點），要和 Cat.swift 一致
 
 
 def source(number):
@@ -23,9 +25,13 @@ def source(number):
 
 
 def biggest(mask):
-    """只留下貓身體那一塊（從圖中央往外找），去掉零星雜點。"""
+    """只留下貓身體那一塊（從最靠近圖中央的地方往外找），去掉零星雜點。"""
     work = Image.fromarray((mask * 255).astype("uint8")).copy()  # 要複製，不然是唯讀的
-    ImageDraw.floodfill(work, (work.width // 2, work.height // 2), 128)
+    # 先縮掉幾圈，中央附近的小雜點才不會被當成貓
+    core = np.array(work.filter(ImageFilter.MinFilter(9))) > 0
+    ys, xs = np.where(core)
+    k = ((xs - work.width // 2) ** 2 + (ys - work.height // 2) ** 2).argmin()
+    ImageDraw.floodfill(work, (int(xs[k]), int(ys[k])), 128)
     return np.array(work) == 128
 
 
@@ -109,6 +115,118 @@ def peek(page):
     Image.alpha_composite(shadow, head).crop((262, 78, 424, 204)).save(OUT / "peek.png")
 
 
+# 有「連續-動作名.png」（2x2 四格）的動作就逐格播放，沒有就用單張
+LOOPS = {"舔掌": "lickPaw", "舔背": "lickBack", "舔胸": "lickChest", "舔腳": "lickFoot", "抓牆": "scratch",
+         "招手": "wave", "打哈欠": "yawn", "翻肚": "roll", "翹屁股": "pounce", "伸懶腰": "stretch"}
+
+
+def fur(a):
+    """淺色毛的平均顏色"""
+    rgb = a[..., :3]
+    return rgb[(a[..., 3] > 240) & (rgb.min(-1) > 185) & (rgb[..., 0] >= rgb[..., 2])].mean(0)
+
+
+def tone(a, like):
+    """把毛色調成和 like 一樣，不同次生成的圖才不會忽冷忽暖。"""
+    out = a.copy()
+    out[..., :3] = np.clip(a[..., :3] * (fur(like) / fur(a)), 0, 255)
+    return out
+
+
+def quarters(path):
+    """把 2x2 的圖切成四張；貓沒有剛好在正中間分開時，從最空的地方切。四張一樣大，貓的相對位置不變。"""
+    sheet = Image.open(path).convert("RGBA")
+    solid = np.array(sheet.getchannel("A")) > 60
+    def gap(count):
+        n = len(count)
+        near = np.arange(int(n * 0.4), int(n * 0.6))
+        empty = near[count[near] <= count[near].min() + 2]
+        middle = n // 2
+        return middle if middle in empty else int(empty[len(empty) // 2])
+    x, y = gap(solid.sum(0)), gap(solid.sum(1))
+    if (x, y) == (sheet.width // 2, sheet.height // 2):
+        return [sheet.crop((a * x, b * y, (a + 1) * x, (b + 1) * y)) for b in (0, 1) for a in (0, 1)]
+    return [sheet.crop(box) for box in ((0, 0, x, y), (x, 0, sheet.width, y), (0, y, x, sheet.height), (x, y, sheet.width, sheet.height))]
+
+
+def animate(singles, like):
+    found = [(SOURCE / f"連續-{zh}.png", name) for zh, name in LOOPS.items() if (SOURCE / f"連續-{zh}.png").exists()]
+    jobs = []
+    for path, name in found:
+        parts = quarters(path)
+        rows = np.where((np.array(parts[0].getchannel("A")) > 128).any(1))[0]
+        # 大小照單張的那個姿勢（用高度比）
+        target = singles[name]
+        scale = (bottom(target) - np.where((target[..., 3] > 128).any(1))[0][0]) / (rows[-1] - rows[0] + 1)
+        if name == "scratch":
+            scale *= 1.2          # 站直的那張頭畫得比較小，放大到和平常一樣
+        jobs += [(part, scale, True) for part in parts]
+    if not jobs:
+        return {}
+    with Pool(4) as pool:
+        cells = [tone(c, like) for c in pool.starmap(cut, jobs)]
+    for i, (_, name) in enumerate(found):
+        four = cells[i * 4:i * 4 + 4]
+        both = np.maximum.reduce([c[..., 3] for c in four]) > 128   # 四格用同一個基準，才不會抖動
+        columns, floor = np.where(both.any(0))[0], np.where(both.any(1))[0][-1] + 1
+        x = (columns[-1], WALL_X) if name == "scratch" else ((columns[0] + columns[-1]) / 2, 80)
+        for k, cell in enumerate(four):
+            place(cell, f"{name}{k + 1}", x, floor)
+    return {name: cells[i * 4:i * 4 + 4] for i, (_, name) in enumerate(found)}
+
+
+def between(stand, lie, roll):
+    """沒有原圖的過渡姿勢：用彎曲和壓低，從現有的圖做出來。"""
+    w, h, floor = CANVAS[0] * PX + 60, CANVAS[1] * PX + 60, CANVAS[1] * PX + 30
+
+    def page(a, x, to):            # 放到大一點的紙上，橫向位置和畫布一致
+        paper = Image.new("RGBA", (w, h))
+        paper.paste(Image.fromarray(a.round().astype("uint8")), (round(to - x), floor - bottom(a)))
+        return np.array(paper).astype(float)
+
+    def right(a):
+        return np.where((a[..., 3] > 128).any(0))[0][-1]
+
+    def save(a, name, shift=0):
+        place(a, name, (-shift, 0), bottom(a))
+
+    up = lambda y: floor - y       # 離地多高
+    st = page(stand, eye(stand), EYE_X * PX)
+    # 站起身：用畫好的四格，中間再各補一格彎一點點的，動起來比較順。最前面一直貼著牆
+    frames = [warp.crouch(st, floor, 30, 9, 3, 150, 320, 0.985)]          # 先蹲一下
+    sizes = [0.595, 0.58, 0.565, 0.55]                                    # 慢慢接到抓牆那張的大小
+    extra = [(200, 105, 5, 13), (245, 75, 35, 9), (250, 80, 52, 6), None]    # 從哪裡開始彎（x、離地）、身體方向、彎幾度
+    with Pool(4) as pool:
+        rising = pool.starmap(cut, [(part, size, True) for part, size in zip(quarters(SOURCE / "連續-站起身.png"), sizes)])
+    for cell, more in zip(rising, extra):
+        a = page(tone(cell, stand), right(cell), WALL_X * PX)
+        frames.append(a)
+        if more:
+            frames.append(warp.bend(a, (more[0], up(more[1])), more[2], 100, more[3]))
+    for k, a in enumerate(frames):
+        save(a, f"rear{k + 1}", min(0, WALL_X * PX + 2 - right(a)))
+    # 起床：用畫好的四格，大小和趴著那張一樣；後腳撐起來之前多補一格半蹲
+    def span(a):
+        columns = np.where((a[..., 3] > 128).any(0))[0]
+        return columns[-1] - columns[0] + 1
+    parts = quarters(SOURCE / "連續-起床.png")
+    size = span(lie) / span(np.array(parts[0]))
+    with Pool(4) as pool:
+        cells = [tone(c, stand) for c in pool.starmap(cut, [(part, size, True) for part in parts])]
+    middle = eye(cells[3])      # 四格用同一個位置，腳才不會滑
+    lying, half, front, high = [page(c, middle, EYE_X * PX) for c in cells]
+    for k, a in enumerate([lying, half, front, warp.crouch(high, floor, 30, 1, 13, 150, 320, 0.98), high]):
+        save(a, f"up{k + 1}")
+    # 坐下：屁股先放低
+    for k, back in enumerate((11, 24, 29)):
+        save(warp.crouch(st, floor, 30, 1, back, 150, 330, 1 - k * 0.02), f"sit{k + 1}")
+    # 翻過去：滾過頭一點再晃回來
+    columns = np.where((roll[..., 3] > 128).any(0))[0]
+    ro = page(roll, (columns[0] + columns[-1]) / 2, 240)
+    for k, angle in enumerate((-24, -10, 5, -2)):
+        save(warp.turn(ro, (240, up(80)), angle), f"over{k + 1}")
+
+
 def bottom(a):
     return np.where((a[..., 3] > 128).any(1))[0][-1] + 1
 
@@ -138,12 +256,30 @@ def main():
         for i in range(6):
             x, y = i % 3, i // 3
             jobs.append((sheet.crop((round(x * w), round(y * h), round((x + 1) * w), round((y + 1) * h))), EAR * PX / ear, foggy))
+    # 醒來後的各種動作：編號、名稱、在原圖裡的範圍（比例）、縮放後整張圖的寬度
+    tricks = [(7, "wave", (0, 0, .33, .478), 891), (7, "lickPaw", (.331, 0, .654, .478), 891), (7, "roll", (.652, 0, 1, .469), 891),
+              (7, "yawn", (0, .478, .326, 1), 891), (7, "pounce", (.329, .478, .656, 1), 891), (7, "scratch", (.6445, .469, 1, 1), 891),
+              (8, "lickBack", (0, 0, .333, 1), 940), (8, "lickChest", (.333, 0, .667, 1), 940), (8, "lickFoot", (.667, 0, 1, 1), 940)]
+    sheets = {n: source(n) for n in (7, 8)}
+    for number, _, (x0, y0, x1, y1), width in tricks:
+        w, h = sheets[number].size
+        jobs.append((sheets[number].crop((round(x0 * w), round(y0 * h), round(x1 * w), round(y1 * h))), width / w, True))
     with Pool(4) as pool:
         cells = pool.starmap(cut, jobs)
     for k in range(0, 12, 3):   # 同一列共用地面，騰空的那格才會真的離地
         floor = max(bottom(c) for c in cells[k:k + 3])
         for i in range(k, k + 3):
             place(cells[i], f"{'run' if i < 6 else 'walk'}{i % 6 + 1}", (eye(cells[i]), EYE_X), floor)
+    singles = dict(zip([t[1] for t in tricks], cells[12:]))
+    singles["stretch"] = stretch
+    loops = animate(singles, stand)
+    between(stand, lie, loops["roll"][0])
+    for name, cell in list(singles.items())[:-1]:
+        columns = np.where((cell[..., 3] > 128).any(0))[0]
+        if name == "scratch":      # 腳掌對到走路時臉的最前面，走到牆邊剛好抓得到
+            place(cell, name, (columns[-1], WALL_X), bottom(cell))
+        else:
+            place(cell, name, ((columns[0] + columns[-1]) / 2, 80), bottom(cell))
 
 
 if __name__ == "__main__":

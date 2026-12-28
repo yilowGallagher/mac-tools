@@ -3,7 +3,85 @@ import AppKit
 enum Mode: Int { case record, lyrics, sleep }
 
 /// 貓咪正在做的事
-enum Act { case run, sleep, rise, lie, stand, walk, stretch }
+enum Act {
+    case run, sleep, rise, lie, stand, walk, stretch
+    case wave, lickPaw, roll, yawn, pounce, lickBack, lickChest, lickFoot, scratch
+    /// 被叫醒後隨機挑一個
+    static let tricks = CatArt.tricks.keys.filter { $0 != .scratch } // 抓牆只在牆邊做
+    /// 每個動作做多久（秒）
+    var seconds: Double { Film.of(self).total }
+}
+
+/// 一段動作的分鏡：每張圖停多久、花多久融進下一張
+struct Film {
+    private(set) var images: [CGImage] = [], times: [Double] = [], total = 0.0
+
+    mutating func add(_ image: CGImage, _ seconds: Double, blend: Double = 0.04) {
+        images += [image, image]
+        times += [total, total + max(0.001, seconds - blend)]
+        total += seconds
+    }
+    mutating func add(_ list: [CGImage], each seconds: Double) { list.forEach { add($0, seconds) } }
+
+    private static var made: [Act: Film] = [:]
+    static func of(_ act: Act) -> Film {
+        if let film = made[act] { return film }
+        let film = make(act)
+        made[act] = film
+        return film
+    }
+
+    private static func make(_ act: Act) -> Film {
+        var f = Film()
+        let frames = CatArt.tricks[act] ?? [CatArt.stand]
+        func loop(_ step: Double, _ rounds: Int) { for _ in 0..<rounds { f.add(frames, each: step) } }
+        switch act {
+        case .rise: // 抬頭看一下，前腳撐起，後腳站直
+            f.add(CatArt.sleep, 0.3, blend: 0.3)
+            f.add(CatArt.lie, 0.6, blend: 0.12)
+            f.add(CatArt.up.dropLast(), each: 0.13)
+            f.add(CatArt.up.last!, 0.24, blend: 0.14) // 尾巴慢慢揚起
+            f.add(CatArt.stand, 0.1)
+        case .lie:
+            f.add(CatArt.stand, 0.2, blend: 0.14)
+            f.add(CatArt.up.reversed(), each: 0.13)
+            f.add(CatArt.lie, 0.8, blend: 0.35)
+            f.add(CatArt.sleep, 0.1)
+        case .scratch: // 一步步站起身，抓一抓，再慢慢放下來
+            f.add(CatArt.stand, 0.2)
+            f.add(CatArt.rear, each: 0.085)
+            loop(0.13, 10)
+            f.add(CatArt.rear.reversed(), each: 0.095)
+            f.add(CatArt.stand, 0.2)
+        case .roll: // 從睡覺直接翻過去，玩完再趴回來睡
+            f.add(CatArt.sleep, 0.3, blend: 0.3)
+            f.add(CatArt.lie, 0.6, blend: 0.14)
+            f.add(CatArt.over, each: 0.11)
+            loop(0.3, 4)
+            f.add(frames[0], 0.35, blend: 0.2)
+            f.add(CatArt.lie, 0.7, blend: 0.35)
+            f.add(CatArt.sleep, 0.1)
+        case .wave, .lickPaw, .yawn, .lickChest, .lickFoot: // 先坐下
+            f.add(CatArt.stand, 0.15)
+            f.add(CatArt.sit.dropLast(), each: 0.09)
+            f.add(CatArt.sit.last!, 0.2, blend: 0.14)
+            if act == .yawn { // 嘴巴張開再合起來，不重複
+                f.add(frames, each: 0.22)
+                f.add(frames.last!, 0.8)
+                f.add(frames.reversed(), each: 0.16)
+            } else { loop(0.16, 6) }
+            f.add(frames[0], 0.25, blend: 0.14)
+            f.add(CatArt.sit.reversed(), each: 0.09)
+            f.add(CatArt.stand, 0.15)
+        default:
+            f.add(CatArt.stand, 0.3, blend: 0.2)
+            loop(0.17, 6)
+            f.add(frames[0], 0.3, blend: 0.2)
+            f.add(CatArt.stand, 0.1)
+        }
+        return f
+    }
+}
 
 /// 整個小工具的畫面：唱片和貓、泡泡歌詞、睡覺的貓。
 /// 動畫都交給系統的圖層處理，幾乎不吃 CPU。
@@ -13,7 +91,9 @@ final class WidgetView: NSView {
 
     var onClick: (() -> Void)?
     var onMoved: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
     var onDragStart: (() -> Void)?
+    private var waiting: DispatchWorkItem?   // 點了一下，等等看有沒有第二下
     private(set) var mode = Mode.record
     private(set) var isPlaying = false
     private(set) var isDragging = false
@@ -255,11 +335,12 @@ final class WidgetView: NSView {
         switch next {
         case .run: (poses, times, duration, fade) = (CatArt.onRecord, [], 1.05, false)
         case .walk: (poses, times, duration, fade) = (CatArt.walk, [], 1.05, false)
-        case .rise: (poses, times, duration, fade) = ([CatArt.sleep, CatArt.lie, CatArt.lie, CatArt.stand], [0, 0.18, 0.82, 1], 1.4, true)
-        case .lie: (poses, times, duration, fade) = ([CatArt.stand, CatArt.lie, CatArt.lie, CatArt.sleep], [0, 0.18, 0.82, 1], 1.4, true)
-        case .stretch: (poses, times, duration, fade) = ([CatArt.stand, CatArt.stretch, CatArt.stretch, CatArt.stand], [0, 0.1, 0.9, 1], 3, true)
         case .sleep: (poses, times, duration, fade) = ([CatArt.sleep], [], 1.8, false)
         case .stand: (poses, times, duration, fade) = ([CatArt.stand], [], 1.6, false)
+        default: // 做一次的動作，照分鏡播
+            let film = Film.of(next)
+            (poses, duration, fade) = (film.images, film.total, true)
+            times = film.times.map { $0 / film.total }
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -480,7 +561,7 @@ final class WidgetView: NSView {
 
     /// 滑鼠是不是碰到貓
     func touchesCat(_ p: CGPoint) -> Bool {
-        CGRect(x: catHolder.position.x - 62 * catScale, y: catHolder.position.y - 4, width: (mode == .sleep ? 124 : 134) * catScale, height: (act == .sleep ? 50 : 76) * catScale).contains(p)
+        CGRect(x: catHolder.position.x - 62 * catScale, y: catHolder.position.y - 4, width: (mode == .sleep ? 124 : 134) * catScale, height: (act == .sleep ? 50 : 84) * catScale).contains(p)
     }
 
     /// 只有看得到的東西可以點，旁邊透明的地方要讓滑鼠穿過去
@@ -509,7 +590,11 @@ final class WidgetView: NSView {
         guard let pressed else { return }
         let m = NSEvent.mouseLocation, dx = m.x - pressed.mouse.x, dy = m.y - pressed.mouse.y
         if !isDragging && hypot(dx, dy) < 4 { return } // 手抖一下不算拖移
-        if !isDragging { onDragStart?() }
+        if !isDragging {
+            waiting?.cancel()
+            waiting = nil
+            onDragStart?()
+        }
         isDragging = true
         window!.setFrameOrigin(NSPoint(x: pressed.origin.x + dx, y: pressed.origin.y + dy))
     }
@@ -519,8 +604,17 @@ final class WidgetView: NSView {
         if isDragging {
             isDragging = false
             onMoved?()
+        } else if let waiting { // 第二下來了
+            waiting.cancel()
+            self.waiting = nil
+            onDoubleClick?()
         } else {
-            onClick?()
+            let click = DispatchWorkItem { [weak self] in
+                self?.waiting = nil
+                self?.onClick?()
+            }
+            waiting = click
+            DispatchQueue.main.asyncAfter(deadline: .now() + min(NSEvent.doubleClickInterval, 0.3), execute: click)
         }
     }
     override func rightMouseDown(with event: NSEvent) {
